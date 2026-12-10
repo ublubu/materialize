@@ -18,6 +18,7 @@ use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures_util::future::{try_join_all, try_join3};
+use google_cloud_auth::credentials::Builder as CredentialsBuilder;
 use google_cloud_gax::error::rpc::Code;
 use google_cloud_gax::options::RequestOptionsBuilder;
 use google_cloud_gax::paginator::ItemPaginator;
@@ -31,8 +32,13 @@ use mz_ore::cast::CastFrom;
 use mz_ore::metrics::MetricsRegistry;
 
 use crate::cfg::BlobKnobs;
+use crate::gcs::multipart::GcsXmlClient;
 use crate::location::{Blob, BlobMetadata, Determinate, ExternalError};
 use crate::metrics::S3BlobMetrics;
+
+// TODO: Remove the `allow`s once `GcsBlob::set` uses the XML client.
+#[cfg_attr(not(test), allow(dead_code))]
+mod multipart;
 
 /// The size of each concurrent range read in [GcsBlob::get], matching the
 /// part size S3 multipart uploads use.
@@ -45,6 +51,8 @@ pub struct GcsBlobConfig {
     knobs: Arc<dyn BlobKnobs>,
     storage_client: Storage,
     storage_control_client: StorageControl,
+    #[cfg_attr(not(test), allow(dead_code))]
+    xml_client: GcsXmlClient,
     bucket: String,
     prefix: String,
 }
@@ -62,20 +70,29 @@ impl GcsBlobConfig {
         knobs: Box<dyn BlobKnobs>,
         metrics: S3BlobMetrics,
     ) -> Result<Self, ExternalError> {
+        // The SDK clients would build these same default credentials, but the
+        // XML API client needs them too.
+        let credentials = CredentialsBuilder::default()
+            .build()
+            .map_err(|e| anyhow!("GCS credentials builder error: {e}"))?;
         let storage_client = Storage::builder()
+            .with_credentials(credentials.clone())
             .build()
             .await
             .map_err(|e| anyhow!("GCS Storage builder error: {}", e))?;
         let storage_control_client = StorageControl::builder()
+            .with_credentials(credentials.clone())
             .build()
             .await
             .map_err(|e| anyhow!("GCS StorageControl builder error: {}", e))?;
+        let xml_client = GcsXmlClient::new(credentials, bucket.clone(), &*knobs, metrics.clone())?;
 
         Ok(GcsBlobConfig {
             metrics,
             knobs: Arc::from(knobs),
             storage_client,
             storage_control_client,
+            xml_client,
             bucket,
             prefix,
         })
